@@ -30,6 +30,8 @@ type Props = {
   totalPages: number;
   // 아직 뒷이야기를 받고 있어요.
   streaming: boolean;
+  // 다 만든 뒤 빠진 그림을 채우는 중이에요. 그림 없는 쪽에 기본 그림 대신 "그리는 중" 을 보여 줘요.
+  drawing?: boolean;
   // 불러오기 · 생성 실패 문구
   error: string | null;
   // 생성 또는 조회 실패 시 호출하는 재시도 동작입니다.
@@ -53,6 +55,7 @@ export default function StoryFrameScreen({
   pages,
   totalPages,
   streaming,
+  drawing = false,
   error,
   onRetry,
   retryLabel = '다시 만들기',
@@ -102,6 +105,7 @@ export default function StoryFrameScreen({
   const hasNext = index < totalPages - 1;
   const canNext = hasNext && !!pages[index + 1]?.text;
   const writing = streaming && !!page && (!pages[index + 1]?.text || !page.imageUrl);
+  const waitingImage = streaming || drawing;
   useFocusEffect(
     useCallback(() => {
       return () => {
@@ -211,7 +215,7 @@ export default function StoryFrameScreen({
               key={`${illustrationPage?.page ?? index}:${illustrationPage?.imageUrl ?? 'empty'}`}
               imageUrl={illustrationPage?.imageUrl ?? null}
               pageNumber={illustrationPage?.page ?? index + 1}
-              streaming={streaming}
+              streaming={waitingImage}
             />
           </View>
           <View style={[styles.leaf, styles.rightLeaf]}>
@@ -293,7 +297,7 @@ export default function StoryFrameScreen({
                   <StoryIllustration
                     imageUrl={page?.imageUrl ?? null}
                     pageNumber={page?.page ?? index + 1}
-                    streaming={streaming}
+                    streaming={waitingImage}
                   />
                 )}
               </Animated.View>
@@ -322,7 +326,7 @@ export default function StoryFrameScreen({
                   <StoryIllustration
                     imageUrl={pages[turnTarget.index]?.imageUrl ?? null}
                     pageNumber={pages[turnTarget.index]?.page ?? turnTarget.index + 1}
-                    streaming={streaming}
+                    streaming={waitingImage}
                   />
                 ) : (
                   <Text maxFontSizeMultiplier={1.2} style={styles.body}>

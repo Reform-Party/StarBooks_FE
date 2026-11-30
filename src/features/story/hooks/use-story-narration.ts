@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useIsFocused } from 'expo-router';
-import { useRef, useState, useSyncExternalStore } from 'react';
+import { useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AppState } from 'react-native';
 
 import { fetchNarration, requestNarration } from '@/features/story/api/narration-api';
@@ -93,6 +93,18 @@ export function useStoryNarration(id: string | null, story?: Story, canGenerate 
     }
   };
 
+  // 음성 확인 결과는 그때의 상세로 만든 거라, 뒤에 상세가 다시 오면(생성 직후 그림 보충) 빠진 그림을 채워요.
+  const checked = completion.data?.pages;
+  const pages = useMemo(() => {
+    if (!checked || !story) return checked ?? story?.pages;
+    const images = new Map(story.pages.map((page) => [page.page, page.imageUrl]));
+    const filled = checked.map((page) => {
+      const imageUrl = images.get(page.page);
+      return !page.imageUrl && imageUrl ? { ...page, imageUrl } : page;
+    });
+    return filled.some((page, i) => page !== checked[i]) ? filled : checked;
+  }, [checked, story]);
+
   const checkedPages = completion.data?.pages ?? story?.pages ?? [];
   const diagnostics =
     __DEV__ && requestedAt !== null
@@ -101,7 +113,7 @@ export function useStoryNarration(id: string | null, story?: Story, canGenerate 
 
   return {
     diagnostics,
-    pages: completion.data?.pages ?? story?.pages,
+    pages,
     message: error
       ? error.message
       : timedOut

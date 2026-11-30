@@ -27,6 +27,8 @@ type GenerationData = {
   pages: StoryPage[];
   error: string | null;
   receivedDone: boolean;
+  // done 없이 끝낸 뒤 빠진 그림을 상세 조회로 채우는 중
+  fillingImages: boolean;
 };
 
 type GenerationState = GenerationData & {
@@ -44,17 +46,23 @@ const INITIAL: GenerationData = {
   pages: [],
   error: null,
   receivedDone: false,
+  fillingImages: false,
 };
 
 const FALLBACK_ERROR = '동화를 만들지 못했어요';
 const LOST_ERROR = '연결이 끊어졌어요. 다시 시도해 주세요';
 
-// 명세: 연결은 1시간 유지, done 전에 끊기면 다시 연결해요.
-const MAX_WAIT_MS = 600_000;
+// 명세: 연결은 1시간 유지, done 전에 끊기면 다시 연결해요. (서버가 하트비트를 보내면 한 연결이 이만큼 이어져요)
+const MAX_WAIT_MS = 3_600_000;
 const RECONNECT_DELAY_MS = 2_000;
+// 하트비트만 오고 새 쪽이 이만큼 없으면 그 연결을 닫고 상세 조회로 확인해요. (TTS 가 안 끝나 done 이 안 오는 경우 등)
+const ROUND_IDLE_MS = 180_000;
 // 다시 연결해도 새 쪽이 이만큼 연속으로 없으면, 받은 쪽이 있으면 끝난 것으로 · 없으면 실패로 봐요.
 // (done 을 연결이 끊긴 사이에 보냈으면 다시 오지 않아요)
 const MAX_IDLE_ROUNDS = 3;
+// done 없이 끝냈는데 그림이 빠진 쪽이 있으면, 이 간격으로 상세를 다시 조회해 채워요. (최대 IMAGE_FILL_MS)
+const IMAGE_POLL_MS = 15_000;
+const IMAGE_FILL_MS = 600_000;
 
 // 이만큼 기다려도 읽기 화면으로 못 넘어가면: 받은 쪽이 있으면 그것부터 보여 주고, 없으면 더미 동화로 대신해요.
 // (지금 서버는 첫 쪽이 30초쯤 와서 그보다 넉넉하게 둬요)
@@ -91,6 +99,7 @@ const isReady = (pages: StoryPage[]) =>
     const p = pages.find((x) => x.page === n);
     return !!p?.text && !!p.imageUrl;
   });
+const hasMissingImage = (pages: StoryPage[]) => pages.some((p) => !p.imageUrl);
 
 const sleep = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve) => {
@@ -156,7 +165,8 @@ export const useGenerationStore = create<GenerationState>()((set, get) => {
     const pages = mergePages(before, incoming);
     set({
       pages,
-      totalPages: pages.length + 1,
+      // 다 만든 뒤(그림 보충 중)에는 받은 쪽이 마지막 쪽이에요.
+      totalPages: get().status === 'done' ? pages.length : pages.length + 1,
       ...(get().status === 'connecting' && isReady(pages) ? { status: 'ready' as const } : {}),
     });
     const images = (list: StoryPage[]) => list.filter((p) => p.imageUrl).length;
@@ -175,6 +185,30 @@ export const useGenerationStore = create<GenerationState>()((set, get) => {
     }
   };
 
+  // 추정 종료 뒤 그림이 빠진 쪽은 상세를 다시 조회해 채워요. (끊긴 사이에 보낸 삽화는 SSE 로 다시 오지 않아요)
+  const fillImages = async (id: string, signal: AbortSignal) => {
+    if (!hasMissingImage(get().pages)) return;
+    const until = Date.now() + IMAGE_FILL_MS;
+    set({ fillingImages: true });
+    try {
+      while (hasMissingImage(get().pages) && Date.now() < until) {
+        await sleep(IMAGE_POLL_MS, signal);
+        if (signal.aborted) return;
+        const story = await catchUp(id, signal);
+        if (signal.aborted) return;
+        if (!story) continue;
+        addPages(story.pages);
+        // 화면(useStory)이 같은 캐시를 보고 있어서, 채운 그림이 바로 보여요.
+        // 화면이 먼저 보낸 조회가 늦게 와서 이 값을 덮지 않게 취소해요.
+        await queryClient.cancelQueries({ queryKey: ['story', id] });
+        if (signal.aborted) return;
+        queryClient.setQueryData(['story', id], story);
+      }
+    } finally {
+      set({ fillingImages: false });
+    }
+  };
+
   // complete: done 을 받았는지. done 없이 새 쪽이 끊겨 끝낸 경우(추정 종료)는 false 예요.
   const finish = async (id: string, signal: AbortSignal, complete: boolean) => {
     const story = await catchUp(id, signal);
@@ -182,7 +216,7 @@ export const useGenerationStore = create<GenerationState>()((set, get) => {
     if (story) {
       addPages(story.pages);
       // done 을 받은 동화만 캐시에 넣어 같은 id 를 다시 열 때 재요청하지 않아요.
-      // 추정 종료면 뒷부분이 빠졌을 수 있어서 넣지 않고, 다음에 열 때 다시 조회해요. (use-story 는 staleTime: Infinity)
+      // 추정 종료면 뒷부분이 빠졌을 수 있어서 넣지 않고, 화면이 상세를 다시 조회해요. (그림 보충 결과는 넣어요)
       if (complete) queryClient.setQueryData(['story', id], story);
     }
     const { pages } = get();
@@ -191,6 +225,7 @@ export const useGenerationStore = create<GenerationState>()((set, get) => {
       return;
     }
     set({ status: 'done', totalPages: pages.length });
+    if (!complete) await fillImages(id, signal);
   };
 
   // done 을 받을 때까지 SSE 에 붙어 있어요. 끊기면 빠진 쪽을 채우고 다시 연결해요.
@@ -198,6 +233,7 @@ export const useGenerationStore = create<GenerationState>()((set, get) => {
     const { signal } = current;
     const startedAt = Date.now();
     let idleRounds = 0;
+    let reconnected = false;
     for (;;) {
       let progressed = false;
       let done = false;
@@ -205,12 +241,30 @@ export const useGenerationStore = create<GenerationState>()((set, get) => {
       const round = new AbortController();
       const stop = () => round.abort();
       signal.addEventListener('abort', stop, { once: true });
+      // 쪽이 올 때마다 다시 맞춰요. 하트비트만 오면 연결이 끊기지 않아서, 이 타이머로 라운드를 닫아요.
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      const touch = () => {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(stop, ROUND_IDLE_MS);
+      };
+      touch();
       try {
         await subscribeStory(id, {
           signal: round.signal,
           onEvent: (e) => {
             if (signal.aborted) return;
-            if (e.event === 'page') progressed = addPages([toPage(e.data)]) || progressed;
+            // 다시 붙었으면, 직전 상세 조회 ~ 재연결 사이에 보낸 쪽(다시 오지 않아요)을 바로 채워요.
+            // 하트비트로 라운드가 길어져서, 다음 라운드 끝까지 기다리면 쪽이 오래 빠져 있어요.
+            if (e.event === 'connect' && reconnected) {
+              void catchUp(id, round.signal).then((story) => {
+                if (story && !round.signal.aborted)
+                  progressed = addPages(story.pages) || progressed;
+              });
+            }
+            if (e.event === 'page') {
+              touch();
+              progressed = addPages([toPage(e.data)]) || progressed;
+            }
             if (e.event === 'done') {
               done = true;
               set({ receivedDone: true });
@@ -226,6 +280,7 @@ export const useGenerationStore = create<GenerationState>()((set, get) => {
           return;
         }
       } finally {
+        clearTimeout(idleTimer);
         signal.removeEventListener('abort', stop);
       }
       if (signal.aborted) return;
@@ -241,6 +296,7 @@ export const useGenerationStore = create<GenerationState>()((set, get) => {
         fail(LOST_ERROR);
         return;
       }
+      reconnected = true;
       await sleep(RECONNECT_DELAY_MS, signal);
       if (signal.aborted) return;
     }
@@ -261,8 +317,10 @@ export const useGenerationStore = create<GenerationState>()((set, get) => {
       ]);
     } catch (e) {
       if (current.signal.aborted) return;
-      // TypeError 같은 내부 문구가 아이 화면에 보이지 않게, 서버 · 네트워크 오류 문구만 보여 줘요.
       current.abort();
+      // 다 만든 뒤 그림만 채우던 중이면 받은 동화를 그대로 둬요.
+      if (get().status === 'done') return;
+      // TypeError 같은 내부 문구가 아이 화면에 보이지 않게, 서버 · 네트워크 오류 문구만 보여 줘요.
       fail(e instanceof ApiError ? e.message : FALLBACK_ERROR, e);
     } finally {
       clearTimeout(timer);

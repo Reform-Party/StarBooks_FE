@@ -32,6 +32,7 @@ export default function StoryRoute() {
             pages: s.pages,
             totalPages: s.totalPages,
             error: s.error,
+            fillingImages: s.fillingImages,
           }
         : null,
     ),
@@ -56,6 +57,7 @@ export default function StoryRoute() {
         narration={narration}
         totalPages={live.totalPages}
         streaming={!failed && live.status !== 'done'}
+        drawing={live.fillingImages}
         error={failed ? live.error : null}
         onCommentary={
           live.status === 'done' && id
